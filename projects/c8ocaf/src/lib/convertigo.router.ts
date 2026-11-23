@@ -5,6 +5,7 @@ import { C8o, C8oLogLevel, C8oException, C8oLocalCache, Priority } from "c8osdka
 import { DomSanitizer } from "@angular/platform-browser";
 import { C8oPageBase } from "./convertigo.base";
 import { ActivatedRoute } from '@angular/router';
+import { OAUTH_POPUP_FEATURES, oauthPopupName, oauthRequestState, waitOAuthAnswer } from "./convertigo.oauth";
 
 //import { NativePageTransitions, NativeTransitionOptions } from '@ionic-native/native-page-transitions';
 
@@ -441,11 +442,12 @@ export class C8oRouter {
             let win;
             var isABoringBrowser = navigator.vendor && navigator.vendor.indexOf('Apple') > -1 && navigator.userAgent && navigator.userAgent.indexOf('CriOS') == -1 && navigator.userAgent.indexOf('FxiOS') == -1;
             if(isABoringBrowser && window["cordova"] == undefined){
-                win = window.open('about:blank',"cafLogin", "location=no, clearsessioncache=yes, clearcache=yes");
+                // opened during the click (Safari blocks a popup opened later), then sent to the provider by openOAuthLogin
+                win = window.open('about:blank', oauthPopupName(url), OAUTH_POPUP_FEATURES);
             }
             this.c8o.callJson(checkTokenSequence).then((data, params) => {
                 if (data["notoken"] == "true") {
-                    this.openOAuthLogin(url, redirectUri).then((parsedResponse) => {
+                    this.openOAuthLogin(url, redirectUri, isABoringBrowser, win).then((parsedResponse) => {
                         this.c8o.log.debug("Parsed response is : " + JSON.stringify(parsedResponse));
 
                         this.c8o.callJsonObject(loginSequence, parsedResponse)
@@ -465,13 +467,16 @@ export class C8oRouter {
                     })
                 }
                 else {
-                    if(isABoringBrowser){
+                    if(win){
                         win.close();
                     }
                     resolve(data);
                     return null;
                 }
             }).fail((err) => {
+                if(win){
+                    win.close();
+                }
                 reject(err);
             });
 
@@ -520,24 +525,25 @@ export class C8oRouter {
             }
             else {
                 url += "&redirect_uri=" + redirectUri;
-                if(isABoringBrowser){
+                // one popup per provider, one listener per attempt (see convertigo.oauth.ts)
+                const name = oauthPopupName(url);
+                let popup = null;
+                if (isABoringBrowser && win) {
                     win.location = url;
+                    popup = win;
                 }
-                else{
-                    window.open(url.toString(), "cafLogin", "location=no, clearsessioncache=yes, clearcache=yes");
+                else {
+                    popup = window.open(url.toString(), name, OAUTH_POPUP_FEATURES);
                 }
-                window.addEventListener('message', (parsedResponse) => {
-                    if (parsedResponse.data["access_token"] != undefined &&
-                        parsedResponse.data["access_token"] != null) {
-                        resolve(parsedResponse.data);
-                    }
-                    /* 
-                    Disabled because of bug with captchas (ref #27)
-                    else {
-                        this.c8o.log.error("oAuthClient : oAuth authentication error");
-                        reject("oAuth authentication error");
-                    }*/
-                });
+                // messages that are not the answer of this attempt are ignored (other popups, captchas: ref #27)
+                waitOAuthAnswer({ popup: popup, name: name, redirectUri: redirectUri, state: oauthRequestState(url) })
+                    .then((parsedResponse) => {
+                        resolve(parsedResponse);
+                    })
+                    .catch((reason) => {
+                        this.c8o.log.debug("oAuthClient : " + reason);
+                        reject(reason);
+                    });
             }
         });
     }
