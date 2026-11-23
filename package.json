@@ -9,7 +9,8 @@
     "watch": "ng build --watch --configuration development",
     "test": "ng test",
     "install-sdk": "npm install && cd projects/c8ocaf/ && npm install",
-    "build-sdk":"ng build c8ocaf"
+    "build-sdk":"ng build c8ocaf",
+    "test:oauth": "node --experimental-strip-types --test projects/c8ocaf/tests/*.test.mjs"
   },
   "private": true,
   "dependencies": {
