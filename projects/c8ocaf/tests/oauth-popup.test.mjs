@@ -1,7 +1,9 @@
 // Tests of the OAuth popup sign-in (src/lib/convertigo.oauth.ts), run with Node directly:
 //   npm run test:oauth
-// The browser is simulated: the host window keeps its 'message' listeners, popups are reused by name like
-// window.open does, and the callback page of a popup posts its answer with a given origin.
+// The browser is simulated: the host window keeps its 'message' and 'focus' listeners, popups are reused by name like
+// window.open does, closing a popup gives the focus back to the host, and the callback page of a popup posts its answer
+// with a given origin. Each read of popup.closed is counted: the browser reports a Cross-Origin-Opener-Policy violation
+// for a read while the popup shows the page of a provider.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -38,25 +40,36 @@ const ANSWER = {
     google: (code = "google-code") => ({ code, state: "c8ocsrf", access_token: "none", redirect_uri: CALLBACK.google }),
     linkedin: (code = "linkedin-code") => ({ code, state: "c8ocsrf", access_token: "none", redirect_uri: CALLBACK.linkedin }),
 };
-const FAST = { pollInterval: 2, closeDelay: 5 };
+const FAST = { checkDelay: 2, closeDelay: 5 };
 
 class FakeHost {
     constructor() {
         this.location = { href: APP + "/convertigo/projects/C8Oforms/DisplayObjects/mobile/" };
         this.listeners = new Set();
+        this.focusListeners = new Set();
         this.popups = new Map();
     }
     addEventListener(type, listener) {
         if (type === "message") this.listeners.add(listener);
+        if (type === "focus") this.focusListeners.add(listener);
     }
     removeEventListener(type, listener) {
         if (type === "message") this.listeners.delete(listener);
+        if (type === "focus") this.focusListeners.delete(listener);
     }
-    // window.open(url, name): a window of that name still open is reused
+    focus() {
+        for (const listener of [...this.focusListeners]) listener({ type: "focus" });
+    }
+    // window.open(url, name): a window of that name still open is reused; closing it gives the focus back here
     open(url, name) {
         let popup = this.popups.get(name);
-        if (!popup || popup.closed) {
-            popup = { name, closed: false, close() { this.closed = true; } };
+        if (!popup || popup.isClosed) {
+            const host = this;
+            popup = {
+                name, isClosed: false, reads: 0,
+                get closed() { this.reads++; return this.isClosed; },
+                close() { this.isClosed = true; host.focus(); },
+            };
             this.popups.set(name, popup);
         }
         popup.url = url;
@@ -225,9 +238,48 @@ test("a popup closed without an answer rejects the attempt and removes its liste
     assert.equal(host.listeners.size, 0);
 });
 
+test("the popup is not read while the user signs in in it: no Cross-Origin-Opener-Policy report", async () => {
+    const host = new FakeHost();
+    const google = attempt(host, "google");
+    await tick(30);
+    assert.equal(google.popup.reads, 0, "popup.closed is not polled");
+    // the user comes back to the application with the popup still open: it is read once, the attempt goes on
+    host.focus();
+    host.focus();
+    await tick(30);
+    assert.equal(google.popup.reads, 1);
+    assert.equal(google.settled, false);
+    // the callback page answers and closes the popup: the answer ends the attempt, the popup is not read again
+    host.post(google.popup, CLOUD, ANSWER.google());
+    google.popup.close();
+    await google.done;
+    await tick(30);
+    assert.equal(google.value.code, "google-code");
+    assert.equal(google.popup.reads, 1);
+    assert.equal(host.listeners.size + host.focusListeners.size, 0);
+});
+
+test("a tab of the application shown again looks at the popup (mobile browsers open it as a tab)", async () => {
+    const host = new FakeHost();
+    const visibility = new Set();
+    host.document = {
+        visibilityState: "hidden",
+        addEventListener: (type, listener) => type === "visibilitychange" && visibility.add(listener),
+        removeEventListener: (type, listener) => type === "visibilitychange" && visibility.delete(listener),
+    };
+    const linkedin = attempt(host, "linkedin");
+    assert.equal(visibility.size, 1);
+    linkedin.popup.isClosed = true; // the tab of the provider is closed, the focus does not come back as an event
+    host.document.visibilityState = "visible";
+    for (const listener of [...visibility]) listener({ type: "visibilitychange" });
+    await linkedin.done;
+    assert.equal(linkedin.error, OAUTH_POPUP_CLOSED);
+    assert.equal(visibility.size, 0);
+});
+
 test("an answer posted while the callback page closes the popup is still accepted", async () => {
     const host = new FakeHost();
-    const linkedin = attempt(host, "linkedin", { pollInterval: 1, closeDelay: 50 });
+    const linkedin = attempt(host, "linkedin", { checkDelay: 1, closeDelay: 50 });
     linkedin.popup.close();
     await tick(10);
     assert.equal(linkedin.settled, false);
@@ -242,7 +294,7 @@ test("a blocked popup or an invalid redirect URI rejects at once", async () => {
     await assert.rejects(waitOAuthAnswer({ popup: null, name: "x", redirectUri: CALLBACK.google, host }), (e) => e === OAUTH_POPUP_BLOCKED);
     const popup = host.open("about:blank", "y");
     await assert.rejects(waitOAuthAnswer({ popup, name: "y", redirectUri: "javascript:alert(1)", host }), (e) => e === OAUTH_BAD_REDIRECT);
-    assert.equal(popup.closed, true);
+    assert.equal(popup.isClosed, true);
     assert.equal(host.listeners.size, 0);
 });
 

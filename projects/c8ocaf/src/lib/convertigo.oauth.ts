@@ -8,6 +8,9 @@
  *   answer carries them, with the redirect_uri and the state of this attempt;
  * - is removed once the answer is accepted, when the popup is closed (the attempt is then rejected), or when a new
  *   attempt opens the same popup (the previous attempt is then rejected).
+ * Whether the popup was closed is read only when the window that opened it gets the focus back (the user closed the
+ * popup, or came back to the application): reading popup.closed while the popup shows the page of the provider made the
+ * browser report a Cross-Origin-Opener-Policy violation in the console ("would block the window.closed call").
  * Popups are named after the host of the authorize URL, so attempts on different providers never share a window.
  *
  * This file has no import and only uses erasable TypeScript, so that its tests run it with Node directly.
@@ -30,8 +33,8 @@ export interface OAuthPopupOptions {
     state?: string | null;
     /** The window that receives the answer (window by default). */
     host?: any;
-    /** How often the popup is checked for closing, in ms (500 by default). */
-    pollInterval?: number;
+    /** How long after this window gets the focus back the popup is checked for closing, in ms (500 by default). */
+    checkDelay?: number;
     /** How long an answer is still awaited once the popup is closed, in ms (1000 by default). */
     closeDelay?: number;
 }
@@ -125,18 +128,23 @@ export function waitOAuthAnswer(options: OAuthPopupOptions): Promise<any> {
         }
         const redirect: URL = parsed;
         const state =options.state === undefined || options.state === null ? null : String(options.state);
-        const pollInterval = options.pollInterval !== undefined && options.pollInterval > 0 ? options.pollInterval : 500;
+        const checkDelay = options.checkDelay !== undefined && options.checkDelay >= 0 ? options.checkDelay : 500;
         const closeDelay = options.closeDelay !== undefined && options.closeDelay >= 0 ? options.closeDelay : 1000;
         let done = false;
-        let poller: any = null;
+        let checker: any = null;
         let closer: any = null;
+        const page = host.document;
 
         const finish = () => {
             done = true;
             host.removeEventListener("message", onMessage);
-            if (poller !== null) {
-                clearInterval(poller);
-                poller = null;
+            host.removeEventListener("focus", onFocus);
+            if (page && typeof page.removeEventListener === "function") {
+                page.removeEventListener("visibilitychange", onVisible);
+            }
+            if (checker !== null) {
+                clearTimeout(checker);
+                checker = null;
             }
             if (closer !== null) {
                 clearTimeout(closer);
@@ -158,6 +166,33 @@ export function waitOAuthAnswer(options: OAuthPopupOptions): Promise<any> {
                 resolve(event.data);
             }
         };
+        // this window has the focus back: a moment later, the popup is looked at once
+        const onFocus = () => {
+            if (done || closer !== null) {
+                return;
+            }
+            if (checker !== null) {
+                clearTimeout(checker);
+            }
+            checker = setTimeout(() => {
+                checker = null;
+                let closed = false;
+                try {
+                    closed = popup.closed === true;
+                } catch (e) {
+                    closed = false;
+                }
+                if (closed && !done && closer === null) {
+                    // the answer may still be on its way when the callback page closes the popup
+                    closer = setTimeout(() => cancel(OAUTH_POPUP_CLOSED), closeDelay);
+                }
+            }, checkDelay);
+        };
+        const onVisible = () => {
+            if (page.visibilityState !== "hidden") {
+                onFocus();
+            }
+        };
 
         // a new attempt that opens the same popup ends the previous one: both would otherwise accept its answer
         const previous = pendingByPopup[name];
@@ -166,19 +201,9 @@ export function waitOAuthAnswer(options: OAuthPopupOptions): Promise<any> {
         }
         pendingByPopup[name] = cancel;
         host.addEventListener("message", onMessage);
-        poller = setInterval(() => {
-            let closed = false;
-            try {
-                closed = popup.closed === true;
-            } catch (e) {
-                closed = false;
-            }
-            if (closed && !done && closer === null) {
-                clearInterval(poller);
-                poller = null;
-                // the answer may still be on its way when the callback page closes the popup
-                closer = setTimeout(() => cancel(OAUTH_POPUP_CLOSED), closeDelay);
-            }
-        }, pollInterval);
+        host.addEventListener("focus", onFocus);
+        if (page && typeof page.addEventListener === "function") {
+            page.addEventListener("visibilitychange", onVisible);
+        }
     });
 }
